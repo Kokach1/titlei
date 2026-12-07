@@ -6,10 +6,13 @@ import {
 import { sanitizePlainText } from './http.js';
 import { GLOBAL_SYSTEM_PROMPT } from './prompts.js';
 
-const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
-const DEFAULT_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
-const PER_ATTEMPT_TIMEOUT_MS = 12000;
-const TOTAL_GEMINI_BUDGET_MS = 18500;
+const DEFAULT_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
+const DEFAULT_FALLBACK_MODEL = 'gemini-2.5-flash';
+const FAST_FREE_FLASH_BACKUP = 'gemini-3.5-flash-lite';
+const UNIVERSAL_FREE_FLASH_BACKUP = 'gemini-2.5-flash';
+const CONGESTED_PROBE_TIMEOUT_MS = 5500;
+const PER_ATTEMPT_TIMEOUT_MS = 14500;
+const TOTAL_GEMINI_BUDGET_MS = 23500;
 const MAX_TRANSIENT_RETRIES = 1;
 
 let cachedDiscoveredModel: string | null = null;
@@ -156,8 +159,11 @@ function sleep(ms: number): Promise<void> {
 
 function buildThinkingConfig(model: string) {
   const lower = model.toLowerCase();
-  if (lower.includes('gemini-3')) {
+  if (lower.includes('gemini-3') && lower.includes('lite')) {
     return { thinkingLevel: ThinkingLevel.MINIMAL };
+  }
+  if (lower.includes('gemini-3')) {
+    return { thinkingLevel: ThinkingLevel.LOW };
   }
   if (lower.includes('gemini-2.5') || lower.includes('latest')) {
     return { thinkingBudget: 0 };
@@ -384,7 +390,13 @@ export async function generateStructuredWithGemini(
   }
 
   const callModel = deps.callModel ?? defaultCallModel;
-  const models = [cachedDiscoveredModel, primaryModel, fallbackModel]
+  const models = [
+    cachedDiscoveredModel,
+    primaryModel,
+    fallbackModel,
+    FAST_FREE_FLASH_BACKUP,
+    UNIVERSAL_FREE_FLASH_BACKUP,
+  ]
     .filter((m): m is string => Boolean(m))
     .filter(
       (m, i, arr) =>
@@ -402,6 +414,11 @@ export async function generateStructuredWithGemini(
 
     for (let modelIdx = 0; modelIdx < models.length; modelIdx++) {
       const model = models[modelIdx];
+      const isSlowOrUnstableCandidate =
+        model === 'gemini-3.8-flash' ||
+        model === 'gemini-3.7-flash' ||
+        model === 'gemini-3.6-flash' ||
+        model === 'gemini-3.1-flash-lite';
 
       for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt++) {
         const elapsed = Date.now() - startedAt;
@@ -412,7 +429,11 @@ export async function generateStructuredWithGemini(
           break;
         }
 
-        const attemptTimeout = Math.min(PER_ATTEMPT_TIMEOUT_MS, remainingBudget);
+        const cap =
+          isSlowOrUnstableCandidate && modelIdx < models.length - 1
+            ? CONGESTED_PROBE_TIMEOUT_MS
+            : PER_ATTEMPT_TIMEOUT_MS;
+        const attemptTimeout = Math.min(cap, remainingBudget);
 
         try {
           const text = await callModel({
@@ -422,6 +443,9 @@ export async function generateStructuredWithGemini(
             systemInstruction: GLOBAL_SYSTEM_PROMPT,
             timeoutMs: attemptTimeout,
           });
+          if (!deps.callModel) {
+            cachedDiscoveredModel = model;
+          }
           return normalizeGeneratedContent(text);
         } catch (err) {
           const classified = classifyProviderError(err);
@@ -454,7 +478,11 @@ export async function generateStructuredWithGemini(
 
           shouldDiscoverModels = false;
 
-          if ((classified.kind === 'transient' || classified.kind === 'malformed') && attempt < MAX_TRANSIENT_RETRIES) {
+          const isLastModel = modelIdx === models.length - 1;
+          if (
+            (classified.kind === 'malformed' || (classified.kind === 'transient' && isLastModel)) &&
+            attempt < MAX_TRANSIENT_RETRIES
+          ) {
             const backoffMs = 350 * Math.pow(2, attempt);
             if (Date.now() - startedAt + backoffMs + 1500 < TOTAL_GEMINI_BUDGET_MS) {
               await sleep(backoffMs);
@@ -519,10 +547,13 @@ export async function generateStructuredWithGemini(
   }
 
   if (lastClassified.kind === 'transient') {
+    const isOverload = lastClassified.statusCode === 503;
     throw new GeminiServiceError(
       'AI_TEMPORARILY_UNAVAILABLE',
-      'The AI service took too long to respond. Please try again.',
-      504,
+      isOverload
+        ? 'Google AI models are experiencing temporary high demand. Please try again in a moment.'
+        : 'The AI service took too long to respond. Please try again.',
+      isOverload ? 503 : 504,
       true,
     );
   }
