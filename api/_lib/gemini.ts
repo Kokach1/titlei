@@ -336,10 +336,25 @@ async function discoverActiveFlashModels(
     };
 
     textGeminiModels.sort((a, b) => scoreModel(b) - scoreModel(a) || b.localeCompare(a));
+    // Ensure diverse generations/variants are represented in top 5
+    const selected: string[] = [];
+    const pickFirst = (pred: (n: string) => boolean) => {
+      const match = textGeminiModels.find((n) => pred(n) && !selected.includes(n));
+      if (match) selected.push(match);
+    };
+    pickFirst((n) => n.toLowerCase().includes('gemini-3') && n.toLowerCase().includes('flash') && !n.toLowerCase().includes('preview'));
+    pickFirst((n) => n.toLowerCase().includes('gemini-2.5-flash') && !n.toLowerCase().includes('lite'));
+    pickFirst((n) => n.toLowerCase().includes('gemini-2.5-flash-lite'));
+    pickFirst((n) => n.toLowerCase().includes('gemini-2.0-flash') && !n.toLowerCase().includes('lite'));
+    for (const m of textGeminiModels) {
+      if (selected.length >= 5) break;
+      if (!selected.includes(m)) selected.push(m);
+    }
+
     console.info(
-      `[TITLEi Gemini] discovered candidateCount=${textGeminiModels.length} top=${textGeminiModels.slice(0, 3).join(',') || 'none'}`,
+      `[TITLEi Gemini] discovered candidateCount=${textGeminiModels.length} top=${selected.join(',') || 'none'}`,
     );
-    return textGeminiModels.slice(0, 3);
+    return selected;
   } catch (err) {
     const classified = classifyProviderError(err);
     console.error(`[TITLEi Gemini] models.list failed: kind=${classified.kind} status=${classified.statusCode}`);
@@ -486,9 +501,8 @@ export async function generateStructuredWithGemini(
           if (lastClassified.kind === 'key_invalid') {
             break;
           }
-          if (lastClassified.kind === 'quota' && !discovered.toLowerCase().includes('preview')) {
-            break;
-          }
+          // Different Gemini models on the same key have independent free-tier quotas (or limit: 0);
+          // try remaining discovered models on the same key before returning 429.
         }
       }
     }
