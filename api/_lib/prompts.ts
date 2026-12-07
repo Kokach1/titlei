@@ -108,7 +108,7 @@ export function buildRegenerateUserPrompt(req: ParsedRegenerateRequest): string 
     `TARGET SECTION: ${req.target}`,
     `CONFIGURATION: Category=${req.category}, Audience=${req.audience}, Language=${req.language}, Tone=${req.tone}, Format=${req.format}`,
     req.target === 'hashtags' ? `Requested hashtag count: ${req.hashtagCount}` : '',
-    req.target === 'title' ? 'Return 1 new title in "titles".' : '',
+    req.target === 'title' ? 'Return 1 new title in "titles" with quality_score as an integer from 0 to 100 (not 0 to 10).' : '',
     req.target === 'hook' ? 'Return 1 new hook in "hooks".' : '',
     req.target === 'pinned_comment' ? 'Return 1 new pinned comment in "pinned_comments".' : '',
     req.target === 'thumbnail_idea' ? 'Return 3 new concepts in "thumbnail_ideas".' : '',
