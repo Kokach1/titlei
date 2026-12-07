@@ -1,13 +1,13 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import crypto from 'node:crypto';
-import type { ApiErrorPayload } from '../../shared/schemas';
+import type { ApiErrorPayload } from '../../shared/schemas.js';
 
 export const MAX_REQUEST_BYTES = 32 * 1024; // 32 KB
 
 export function getAllowedOrigins(): string[] {
   const configured = process.env.APP_ORIGIN
     ? process.env.APP_ORIGIN.split(',')
-        .map((s) => s.trim())
+        .map((s) => s.trim().replace(/\/+$/, ''))
         .filter(Boolean)
     : [];
 
@@ -16,9 +16,15 @@ export function getAllowedOrigins(): string[] {
       ? ['http://localhost:5173', 'http://localhost:3000', 'http://127.0.0.1:5173']
       : [];
 
-  const vercelUrl = process.env.VERCEL_URL ? [`https://${process.env.VERCEL_URL}`] : [];
+  const vercelOrigins = [
+    process.env.VERCEL_URL,
+    process.env.VERCEL_BRANCH_URL,
+    process.env.VERCEL_PROJECT_PRODUCTION_URL,
+  ]
+    .filter((v): v is string => Boolean(v && v.trim()))
+    .map((host) => (host.startsWith('http') ? host.trim() : `https://${host.trim()}`));
 
-  return [...new Set([...configured, ...vercelUrl, ...devOrigins])];
+  return [...new Set([...configured, ...vercelOrigins, ...devOrigins])];
 }
 
 export function applyApiSecurityHeaders(req: VercelRequest, res: VercelResponse): boolean {

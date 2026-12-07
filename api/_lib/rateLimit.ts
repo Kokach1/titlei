@@ -3,7 +3,7 @@ import { Redis } from '@upstash/redis';
 export interface RateLimitResult {
   allowed: boolean;
   retryAfterSeconds?: number;
-  reason?: 'MINUTE_LIMIT' | 'HOUR_LIMIT' | 'CONCURRENCY_LIMIT' | 'UNCONFIGURED';
+  reason?: 'MINUTE_LIMIT' | 'HOUR_LIMIT' | 'CONCURRENCY_LIMIT' | 'UNCONFIGURED' | 'REDIS_ERROR';
   release?: () => Promise<void>;
 }
 
@@ -13,10 +13,14 @@ const MAX_CONCURRENT = 2;
 
 let cachedRedis: Redis | null = null;
 
+function cleanEnvValue(val?: string): string {
+  return (val ?? '').trim().replace(/^["']|["']$/g, '');
+}
+
 function getRedisClient(): Redis | null {
-  const url = process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (!url || !token) return null;
+  const url = cleanEnvValue(process.env.UPSTASH_REDIS_REST_URL);
+  const token = cleanEnvValue(process.env.UPSTASH_REDIS_REST_TOKEN);
+  if (!url || !token || !url.startsWith('https://')) return null;
   if (!cachedRedis) {
     cachedRedis = new Redis({ url, token });
   }
@@ -54,9 +58,19 @@ export async function enforceRateLimit(
   const concurrentKey = `rl:conc:${clientId}`;
 
   // Check concurrency first
-  const concCount = await redis.incr(concurrentKey);
-  if (concCount === 1) {
-    await redis.expire(concurrentKey, 45);
+  let concCount: number;
+  try {
+    concCount = await redis.incr(concurrentKey);
+    if (concCount === 1) {
+      await redis.expire(concurrentKey, 45);
+    }
+  } catch {
+    console.error('[TITLEi RateLimit] Redis request failed during concurrency check');
+    return {
+      allowed: false,
+      retryAfterSeconds: 15,
+      reason: 'REDIS_ERROR',
+    };
   }
   if (concCount > MAX_CONCURRENT) {
     await redis.decr(concurrentKey).catch(() => {});

@@ -1,5 +1,5 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { applyApiSecurityHeaders, sendError } from './_lib/http';
+import { applyApiSecurityHeaders, sendError } from './_lib/http.js';
 
 export default function handler(req: VercelRequest, res: VercelResponse) {
   const originAllowed = applyApiSecurityHeaders(req, res);

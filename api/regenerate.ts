@@ -4,20 +4,20 @@ import {
   type ApiSuccessPayload,
   type CustomSection,
   type GeneratedContent,
-} from '../shared/schemas';
+} from '../shared/schemas.js';
 import {
   applyApiSecurityHeaders,
   getTrustedClientIdentifier,
   parseJsonBody,
   sendError,
-} from './_lib/http';
-import { enforceRateLimit } from './_lib/rateLimit';
-import { buildRegenerateUserPrompt } from './_lib/prompts';
+} from './_lib/http.js';
+import { enforceRateLimit } from './_lib/rateLimit.js';
+import { buildRegenerateUserPrompt } from './_lib/prompts.js';
 import {
   GeminiServiceError,
   generateStructuredWithGemini,
   type GeminiGatewayDeps,
-} from './_lib/gemini';
+} from './_lib/gemini.js';
 
 export interface RegenerateHandlerDeps {
   rateLimiter?: typeof enforceRateLimit;
@@ -81,8 +81,17 @@ export async function handleRegenerate(
           res,
           503,
           'RATE_LIMITER_UNCONFIGURED',
-          'Service rate limiting is not configured.',
+          'Rate limiting environment variables are not configured.',
           false,
+        );
+      }
+      if (rl.reason === 'REDIS_ERROR') {
+        return sendError(
+          res,
+          503,
+          'RATE_LIMITER_UNAVAILABLE',
+          'Rate limit store is unreachable. Verify UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN.',
+          true,
         );
       }
       return sendError(

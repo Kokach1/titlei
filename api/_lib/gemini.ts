@@ -2,9 +2,9 @@ import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import {
   generatedContentSchema,
   type GeneratedContent,
-} from '../../shared/schemas';
-import { sanitizePlainText } from './http';
-import { GLOBAL_SYSTEM_PROMPT } from './prompts';
+} from '../../shared/schemas.js';
+import { sanitizePlainText } from './http.js';
+import { GLOBAL_SYSTEM_PROMPT } from './prompts.js';
 
 const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
 const DEFAULT_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
