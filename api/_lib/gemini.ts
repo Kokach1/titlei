@@ -13,6 +13,7 @@ const TOTAL_GEMINI_BUDGET_MS = 18500;
 const MAX_TRANSIENT_RETRIES = 1;
 
 let cachedDiscoveredModel: string | null = null;
+const unavailableModels = new Set<string>();
 
 function cleanEnv(val?: string): string {
   return (val ?? '').trim().replace(/^["']|["']$/g, '');
@@ -158,7 +159,7 @@ function buildThinkingConfig(model: string) {
   if (lower.includes('gemini-3')) {
     return { thinkingLevel: ThinkingLevel.MINIMAL };
   }
-  if (lower.includes('gemini-2.5')) {
+  if (lower.includes('gemini-2.5') || lower.includes('latest')) {
     return { thinkingBudget: 0 };
   }
   return undefined;
@@ -324,12 +325,13 @@ async function discoverActiveFlashModels(
       const l = name.toLowerCase();
       let score = 0;
       if (l.includes('flash')) score += 50;
+      if (l.includes('lite')) score += 15; // Flash-Lite has lowest latency & highest RPM/TPM quota
       if (l.includes('gemini-3')) score += 30;
-      else if (l.includes('gemini-2.5')) score += 20;
-      else if (l.includes('gemini-2')) score += 10;
-      if (l.includes('latest')) score += 15;
-      if (l.includes('lite')) score -= 3;
-      if (l.includes('exp') || l.includes('thinking')) score -= 10;
+      else if (l.includes('gemini-2.5')) score += 22;
+      else if (l.includes('gemini-2.0')) score += 14;
+      if (l.includes('preview')) score -= 4;
+      if (l.includes('latest')) score -= 6;
+      if (l.includes('exp') || l.includes('thinking') || l.includes('001')) score -= 12;
       return score;
     };
 
@@ -365,9 +367,13 @@ export async function generateStructuredWithGemini(
   }
 
   const callModel = deps.callModel ?? defaultCallModel;
-  const models = [cachedDiscoveredModel, primaryModel, fallbackModel].filter(
-    (m, i, arr): m is string => Boolean(m) && arr.indexOf(m) === i,
-  );
+  const models = [cachedDiscoveredModel, primaryModel, fallbackModel]
+    .filter((m): m is string => Boolean(m))
+    .filter(
+      (m, i, arr) =>
+        arr.indexOf(m) === i &&
+        (Boolean(deps.callModel) || !unavailableModels.has(m)),
+    );
 
   const startedAt = Date.now();
   let lastClassified: ClassifiedError = { kind: 'fatal', statusCode: 500 };
@@ -427,7 +433,10 @@ export async function generateStructuredWithGemini(
           }
 
           if (classified.kind === 'model_unavailable') {
-            // Move to fallback model on same key
+            // Remember 404 model in warm instance and move to fallback
+            if (!deps.callModel) {
+              unavailableModels.add(model);
+            }
             break;
           }
 
