@@ -8,14 +8,8 @@ import { GLOBAL_SYSTEM_PROMPT } from './prompts.js';
 
 const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
 const DEFAULT_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
-const EXTRA_FLASH_FALLBACKS = [
-  'gemini-3-flash-preview',
-  'gemini-3.5-flash-lite',
-  'gemini-3.1-flash-lite-preview',
-  'gemini-2.5-flash',
-] as const;
 const PER_ATTEMPT_TIMEOUT_MS = 12000;
-const TOTAL_GEMINI_BUDGET_MS = 17500;
+const TOTAL_GEMINI_BUDGET_MS = 18500;
 const MAX_TRANSIENT_RETRIES = 1;
 
 let cachedDiscoveredModel: string | null = null;
@@ -298,20 +292,27 @@ export class GeminiServiceError extends Error {
   }
 }
 
-async function discoverActiveFlashModel(
+async function discoverActiveFlashModels(
   apiKey: string,
   excludeModels: Set<string>,
-): Promise<string | null> {
+): Promise<string[]> {
   try {
     const ai = new GoogleGenAI({ apiKey });
-    const pager = await ai.models.list({ config: { pageSize: 50 } });
-    const candidates = pager.page
+    const pager = await ai.models.list({ config: { pageSize: 100 } });
+    const textGeminiModels = pager.page
       .filter((m) => {
         const name = (m.name ?? '').replace(/^models\//, '');
         if (!name || excludeModels.has(name)) return false;
         const lower = name.toLowerCase();
-        if (!lower.includes('gemini') || !lower.includes('flash')) return false;
-        if (lower.includes('image') || lower.includes('audio') || lower.includes('tts')) {
+        if (!lower.includes('gemini')) return false;
+        if (
+          lower.includes('image') ||
+          lower.includes('audio') ||
+          lower.includes('tts') ||
+          lower.includes('embedding') ||
+          lower.includes('robotics') ||
+          lower.includes('computer-use')
+        ) {
           return false;
         }
         const actions = m.supportedActions ?? [];
@@ -319,11 +320,28 @@ async function discoverActiveFlashModel(
       })
       .map((m) => (m.name ?? '').replace(/^models\//, ''));
 
-    // Prefer newest Gemini 3/2.5 Flash models
-    candidates.sort((a, b) => b.localeCompare(a));
-    return candidates[0] ?? null;
-  } catch {
-    return null;
+    const scoreModel = (name: string): number => {
+      const l = name.toLowerCase();
+      let score = 0;
+      if (l.includes('flash')) score += 50;
+      if (l.includes('gemini-3')) score += 30;
+      else if (l.includes('gemini-2.5')) score += 20;
+      else if (l.includes('gemini-2')) score += 10;
+      if (l.includes('latest')) score += 15;
+      if (l.includes('lite')) score -= 3;
+      if (l.includes('exp') || l.includes('thinking')) score -= 10;
+      return score;
+    };
+
+    textGeminiModels.sort((a, b) => scoreModel(b) - scoreModel(a) || b.localeCompare(a));
+    console.info(
+      `[TITLEi Gemini] discovered candidateCount=${textGeminiModels.length} top=${textGeminiModels.slice(0, 3).join(',') || 'none'}`,
+    );
+    return textGeminiModels.slice(0, 3);
+  } catch (err) {
+    const classified = classifyProviderError(err);
+    console.error(`[TITLEi Gemini] models.list failed: kind=${classified.kind} status=${classified.statusCode}`);
+    return [];
   }
 }
 
@@ -347,12 +365,9 @@ export async function generateStructuredWithGemini(
   }
 
   const callModel = deps.callModel ?? defaultCallModel;
-  const models = [
-    cachedDiscoveredModel,
-    primaryModel,
-    fallbackModel,
-    ...EXTRA_FLASH_FALLBACKS,
-  ].filter((m, i, arr): m is string => Boolean(m) && arr.indexOf(m) === i);
+  const models = [cachedDiscoveredModel, primaryModel, fallbackModel].filter(
+    (m, i, arr): m is string => Boolean(m) && arr.indexOf(m) === i,
+  );
 
   const startedAt = Date.now();
   let lastClassified: ClassifiedError = { kind: 'fatal', statusCode: 500 };
@@ -434,21 +449,23 @@ export async function generateStructuredWithGemini(
       if (keyFailedPermanently || Date.now() - startedAt >= TOTAL_GEMINI_BUDGET_MS - 1200) break;
     }
 
-    // If all static model IDs returned 404 on a real SDK call, discover an active Flash model dynamically
+    // If all static model IDs returned 404 on a real SDK call, discover active Flash models dynamically
     if (
       allModelsUnavailable &&
       !deps.callModel &&
       Date.now() - startedAt < TOTAL_GEMINI_BUDGET_MS - 3000
     ) {
-      const discovered = await discoverActiveFlashModel(apiKey, new Set(models));
-      if (discovered) {
+      const discoveredList = await discoverActiveFlashModels(apiKey, new Set(models));
+      for (const discovered of discoveredList) {
+        const remaining = TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt);
+        if (remaining < 2500) break;
         try {
           const text = await callModel({
             apiKey,
             model: discovered,
             prompt,
             systemInstruction: GLOBAL_SYSTEM_PROMPT,
-            timeoutMs: Math.max(3000, TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt)),
+            timeoutMs: Math.min(PER_ATTEMPT_TIMEOUT_MS, remaining),
           });
           cachedDiscoveredModel = discovered;
           return normalizeGeneratedContent(text);
@@ -457,6 +474,9 @@ export async function generateStructuredWithGemini(
           console.error(
             `[TITLEi Gemini] discovered model failed: model=${discovered} kind=${lastClassified.kind} status=${lastClassified.statusCode}`,
           );
+          if (lastClassified.kind === 'quota' || lastClassified.kind === 'key_invalid') {
+            break;
+          }
         }
       }
     }
