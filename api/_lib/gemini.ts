@@ -318,7 +318,9 @@ async function discoverActiveFlashModels(
           lower.includes('tts') ||
           lower.includes('embedding') ||
           lower.includes('robotics') ||
-          lower.includes('computer-use')
+          lower.includes('computer-use') ||
+          lower === 'gemini-2.5-flash-lite' ||
+          lower === 'gemini-2.0-flash'
         ) {
           return false;
         }
@@ -519,11 +521,14 @@ export async function generateStructuredWithGemini(
           cachedDiscoveredModel = discovered;
           return normalizeGeneratedContent(text);
         } catch (err) {
-          lastClassified = classifyProviderError(err);
+          const discClassified = classifyProviderError(err);
+          if (discClassified.kind !== 'model_unavailable') {
+            lastClassified = discClassified;
+          }
           console.error(
-            `[TITLEi Gemini] discovered model failed: model=${discovered} kind=${lastClassified.kind} status=${lastClassified.statusCode}`,
+            `[TITLEi Gemini] discovered model failed: model=${discovered} kind=${discClassified.kind} status=${discClassified.statusCode}`,
           );
-          if (lastClassified.kind === 'key_invalid') {
+          if (discClassified.kind === 'key_invalid') {
             break;
           }
         }
