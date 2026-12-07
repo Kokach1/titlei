@@ -1,0 +1,363 @@
+import { GoogleGenAI, Type, type Schema } from '@google/genai';
+import {
+  generatedContentSchema,
+  type GeneratedContent,
+} from '../../shared/schemas';
+import { sanitizePlainText } from './http';
+import { GLOBAL_SYSTEM_PROMPT } from './prompts';
+
+const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
+const DEFAULT_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+const REQUEST_TIMEOUT_MS = 26000;
+const MAX_TRANSIENT_RETRIES = 2;
+
+const GEMINI_RESPONSE_SCHEMA: Schema = {
+  type: Type.OBJECT,
+  required: [
+    'titles',
+    'description',
+    'hashtags',
+    'tags',
+    'hooks',
+    'thumbnail_ideas',
+    'pinned_comments',
+  ],
+  properties: {
+    titles: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        required: ['text', 'style', 'reasoning', 'quality_score'],
+        properties: {
+          text: { type: Type.STRING },
+          style: { type: Type.STRING },
+          reasoning: { type: Type.STRING },
+          quality_score: { type: Type.INTEGER },
+        },
+      },
+    },
+    description: { type: Type.STRING },
+    descriptions: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    hashtags: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    tags: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    hooks: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    thumbnail_ideas: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        required: ['concept', 'text', 'composition', 'colors'],
+        properties: {
+          concept: { type: Type.STRING },
+          text: { type: Type.STRING },
+          composition: { type: Type.STRING },
+          colors: { type: Type.STRING },
+        },
+      },
+    },
+    pinned_comments: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+  },
+};
+
+export interface GeminiGatewayDeps {
+  callModel?: (params: {
+    apiKey: string;
+    model: string;
+    prompt: string;
+    systemInstruction: string;
+    timeoutMs: number;
+  }) => Promise<string>;
+}
+
+interface ClassifiedError {
+  kind: 'key_invalid' | 'quota' | 'transient' | 'model_unavailable' | 'malformed' | 'fatal';
+  statusCode: number;
+}
+
+export function classifyProviderError(err: unknown): ClassifiedError {
+  if (err instanceof SyntaxError || (err && typeof err === 'object' && (err as { name?: string }).name === 'ZodError')) {
+    return { kind: 'malformed', statusCode: 502 };
+  }
+
+  const obj = (err ?? {}) as { status?: number; code?: number; message?: string };
+  const status = Number(obj.status ?? obj.code ?? 0);
+  const msg = String(obj.message ?? '').toLowerCase();
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('api key not valid') ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('permission_denied') ||
+    msg.includes('unauthenticated')
+  ) {
+    return { kind: 'key_invalid', statusCode: status || 401 };
+  }
+
+  if (
+    status === 429 ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('quota') ||
+    msg.includes('rate limit')
+  ) {
+    return { kind: 'quota', statusCode: 429 };
+  }
+
+  if (status === 404 || msg.includes('model') && msg.includes('not found')) {
+    return { kind: 'model_unavailable', statusCode: 404 };
+  }
+
+  if (
+    status === 408 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    msg.includes('timeout') ||
+    msg.includes('aborted') ||
+    msg.includes('econnreset') ||
+    msg.includes('fetch failed')
+  ) {
+    return { kind: 'transient', statusCode: status || 503 };
+  }
+
+  return { kind: 'fatal', statusCode: status || 500 };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function defaultCallModel(params: {
+  apiKey: string;
+  model: string;
+  prompt: string;
+  systemInstruction: string;
+  timeoutMs: number;
+}): Promise<string> {
+  const ai = new GoogleGenAI({ apiKey: params.apiKey });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs);
+
+  try {
+    const response = await ai.models.generateContent({
+      model: params.model,
+      contents: params.prompt,
+      config: {
+        systemInstruction: params.systemInstruction,
+        temperature: 0.8,
+        maxOutputTokens: 4096,
+        responseMimeType: 'application/json',
+        responseSchema: GEMINI_RESPONSE_SCHEMA,
+        abortSignal: controller.signal,
+      },
+    });
+    return response.text ?? '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function normalizeGeneratedContent(rawJsonText: string): GeneratedContent {
+  let clean = rawJsonText.trim();
+  if (clean.startsWith('```')) {
+    clean = clean.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  }
+
+  const parsedJson = JSON.parse(clean) as Record<string, unknown>;
+  if (parsedJson && Array.isArray(parsedJson.titles)) {
+    parsedJson.titles = parsedJson.titles.map((item) => {
+      if (item && typeof item === 'object' && 'quality_score' in item) {
+        const score = Number((item as { quality_score: unknown }).quality_score);
+        return {
+          ...item,
+          quality_score: Number.isFinite(score)
+            ? Math.max(0, Math.min(100, Math.round(score)))
+            : 75,
+        };
+      }
+      return item;
+    });
+  }
+  const validated = generatedContentSchema.parse(parsedJson);
+
+  const uniqueHashtags: string[] = [];
+  const seenHashtags = new Set<string>();
+  for (const tag of validated.hashtags) {
+    const cleanTag = sanitizePlainText(tag).replace(/\s+/g, '');
+    if (!cleanTag) continue;
+    const withHash = cleanTag.startsWith('#') ? cleanTag : `#${cleanTag}`;
+    if (!seenHashtags.has(withHash.toLowerCase())) {
+      seenHashtags.add(withHash.toLowerCase());
+      uniqueHashtags.push(withHash);
+    }
+  }
+
+  const uniqueTags: string[] = [];
+  const seenTags = new Set<string>();
+  for (const t of validated.tags) {
+    const cleanTag = sanitizePlainText(t);
+    if (!cleanTag || seenTags.has(cleanTag.toLowerCase())) continue;
+    seenTags.add(cleanTag.toLowerCase());
+    uniqueTags.push(cleanTag);
+  }
+
+  return {
+    titles: validated.titles.map((t) => ({
+      text: sanitizePlainText(t.text),
+      style: sanitizePlainText(t.style),
+      reasoning: sanitizePlainText(t.reasoning),
+      quality_score: Math.max(0, Math.min(100, Math.round(t.quality_score))),
+    })),
+    description: sanitizePlainText(validated.description),
+    descriptions: validated.descriptions?.map(sanitizePlainText).filter(Boolean),
+    hashtags: uniqueHashtags,
+    tags: uniqueTags,
+    hooks: validated.hooks.map(sanitizePlainText).filter(Boolean),
+    thumbnail_ideas: validated.thumbnail_ideas.map((idea) => ({
+      concept: sanitizePlainText(idea.concept),
+      text: sanitizePlainText(idea.text),
+      composition: sanitizePlainText(idea.composition),
+      colors: sanitizePlainText(idea.colors),
+    })),
+    pinned_comments: validated.pinned_comments.map(sanitizePlainText).filter(Boolean),
+  };
+}
+
+export class GeminiServiceError extends Error {
+  code: string;
+  httpStatus: number;
+  retryable: boolean;
+
+  constructor(code: string, message: string, httpStatus: number, retryable: boolean) {
+    super(message);
+    this.name = 'GeminiServiceError';
+    this.code = code;
+    this.httpStatus = httpStatus;
+    this.retryable = retryable;
+  }
+}
+
+export async function generateStructuredWithGemini(
+  prompt: string,
+  deps: GeminiGatewayDeps = {},
+): Promise<GeneratedContent> {
+  const key1 = process.env.GEMINI_API_KEY_1?.trim();
+  const key2 = process.env.GEMINI_API_KEY_2?.trim();
+  const primaryModel = process.env.GEMINI_PRIMARY_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
+  const fallbackModel = process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
+
+  const keys = [key1, key2].filter((k): k is string => Boolean(k));
+  if (keys.length === 0) {
+    throw new GeminiServiceError(
+      'AI_NOT_CONFIGURED',
+      'AI generation service is not configured yet.',
+      503,
+      false,
+    );
+  }
+
+  const callModel = deps.callModel ?? defaultCallModel;
+  const models = [primaryModel, fallbackModel].filter(
+    (m, i, arr) => Boolean(m) && arr.indexOf(m) === i,
+  );
+
+  let lastClassified: ClassifiedError = { kind: 'fatal', statusCode: 500 };
+
+  for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
+    const apiKey = keys[keyIdx];
+    let keyFailedPermanently = false;
+
+    for (let modelIdx = 0; modelIdx < models.length; modelIdx++) {
+      const model = models[modelIdx];
+
+      for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt++) {
+        try {
+          const text = await callModel({
+            apiKey,
+            model,
+            prompt,
+            systemInstruction: GLOBAL_SYSTEM_PROMPT,
+            timeoutMs: REQUEST_TIMEOUT_MS,
+          });
+          return normalizeGeneratedContent(text);
+        } catch (err) {
+          const classified = classifyProviderError(err);
+          lastClassified = classified;
+
+          // Sanitized error log without ever printing API keys or raw user topics
+          console.error(
+            `[TITLEi Gemini] attempt failed: keySlot=${keyIdx + 1} model=${model} kind=${classified.kind} status=${classified.statusCode}`,
+          );
+
+          if (classified.kind === 'key_invalid') {
+            // Eligible key-specific failure -> rotate to key 2 if available
+            keyFailedPermanently = true;
+            break;
+          }
+
+          if (classified.kind === 'quota') {
+            // Do not rotate keys to bypass quota limits
+            throw new GeminiServiceError(
+              'AI_QUOTA_EXCEEDED',
+              'The AI service is temporarily at capacity. Please wait a moment and try again.',
+              429,
+              true,
+            );
+          }
+
+          if (classified.kind === 'model_unavailable') {
+            // Move to fallback model on same key
+            break;
+          }
+
+          if ((classified.kind === 'transient' || classified.kind === 'malformed') && attempt < MAX_TRANSIENT_RETRIES) {
+            const backoffMs = 350 * Math.pow(2, attempt);
+            await sleep(backoffMs);
+            continue;
+          }
+
+          // Exhausted retries for this model
+          break;
+        }
+      }
+
+      if (keyFailedPermanently) break;
+    }
+
+    // Only attempt secondary key on eligible key-specific failures
+    if (!keyFailedPermanently) {
+      break;
+    }
+  }
+
+  if (lastClassified.kind === 'transient') {
+    throw new GeminiServiceError(
+      'AI_TEMPORARILY_UNAVAILABLE',
+      'The AI service took too long to respond. Please try again.',
+      504,
+      true,
+    );
+  }
+
+  throw new GeminiServiceError(
+    'AI_GENERATION_FAILED',
+    'Unable to generate content right now. Please try again shortly.',
+    502,
+    true,
+  );
+}

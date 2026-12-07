@@ -1,0 +1,24 @@
+- name: bug
+  color: "EF4444"
+  description: Something isn't working as expected
+- name: enhancement
+  color: "A855F7"
+  description: New feature or improvement
+- name: security
+  color: "DC2626"
+  description: Security, rate limiting, CSP, or secret handling
+- name: ui/ux
+  color: "818CF8"
+  description: PC, tablet, mobile responsiveness and visual polish
+- name: pwa
+  color: "22C55E"
+  description: Progressive Web App manifest, icons, or service worker
+- name: backend
+  color: "EAB308"
+  description: Vercel Serverless Functions and Gemini integration
+- name: documentation
+  color: "0EA5E9"
+  description: Documentation, README, or templates
+- name: triage
+  color: "71717A"
+  description: Needs review and prioritization
