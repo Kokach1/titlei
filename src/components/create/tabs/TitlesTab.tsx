@@ -171,7 +171,7 @@ export const TitlesTab: React.FC<TitlesTabProps> = ({
                         </div>
                       </div>
                     ) : (
-                      <p className="text-[15px] font-medium leading-snug text-foreground break-words">
+                      <p className="text-[15px] lg:text-base font-medium leading-snug text-foreground break-words">
                         {isRegenerating ? (
                           <span className="inline-flex items-center gap-2 text-foreground-secondary">
                             <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />

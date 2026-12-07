@@ -64,7 +64,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
   }, [toggleSidebar]);
 
   return (
-    <div className="flex min-h-dvh w-full flex-col overflow-x-hidden bg-background text-foreground pb-[env(safe-area-inset-bottom)]">
+    <div className="flex min-h-dvh w-full flex-col overflow-x-clip bg-background text-foreground pb-[env(safe-area-inset-bottom)]">
       {/* Persistent Top Navbar with Always-Visible Site Logo */}
       <Topbar
         currentRoute={currentRoute}
@@ -90,7 +90,7 @@ export const AppShell: React.FC<AppShellProps> = ({ children }) => {
 
       <div className="flex min-w-0 flex-1">
         {/* Desktop Sidebar */}
-        <div className="hidden lg:block lg:sticky lg:top-16 lg:h-[calc(100dvh-4rem)]">
+        <div className="hidden lg:block lg:sticky lg:top-16 lg:h-[calc(100dvh-4rem)] lg:self-start">
           <Sidebar
             currentRoute={currentRoute}
             collapsed={sidebarCollapsed}

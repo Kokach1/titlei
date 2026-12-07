@@ -124,10 +124,10 @@ export const CreatePage: React.FC = () => {
             <span className="h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
             YOUR AI CONTENT STUDIO
           </p>
-          <h2 className="font-display text-[clamp(1.65rem,2.6vw,2.5rem)] font-bold leading-[1.12] tracking-tight text-foreground">
+          <h2 className="font-display text-[clamp(1.65rem,2.9vw,2.75rem)] font-bold leading-[1.12] tracking-tight text-foreground">
             Every great video starts with an idea.
           </h2>
-          <p className="text-sm sm:text-base text-foreground-secondary">
+          <p className="text-sm sm:text-base lg:text-lg text-foreground-secondary">
             Turn your ideas into titles people want to click.{' '}
             <span className="text-foreground-muted">
               Generate YouTube-ready titles, descriptions and hashtags in seconds.

@@ -1,4 +1,4 @@
-﻿# TITLEi — AI YouTube Content Studio
+# TITLEi — AI YouTube Content Studio
 
 > **Your ideas. Better titles.**  
 > An AI-powered YouTube content generation studio that transforms simple video ideas into engaging titles, descriptions, hashtags, tags, opening hooks, thumbnail concepts, and pinned comments.

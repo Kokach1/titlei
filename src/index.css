@@ -48,11 +48,25 @@ html.light {
     background-color: var(--color-bg);
     color: var(--color-text-primary);
     scroll-behavior: smooth;
+    font-size: 16px;
+  }
+
+  @media (min-width: 1280px) {
+    html {
+      font-size: 17px;
+    }
+  }
+
+  @media (min-width: 1600px) {
+    html {
+      font-size: 18px;
+    }
   }
 
   body {
     margin: 0;
     min-height: 100vh;
+    overflow-x: clip;
     background-color: var(--color-bg);
     color: var(--color-text-primary);
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
