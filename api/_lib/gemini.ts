@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type, type Schema } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type Schema } from '@google/genai';
 import {
   generatedContentSchema,
   type GeneratedContent,
@@ -8,8 +8,10 @@ import { GLOBAL_SYSTEM_PROMPT } from './prompts.js';
 
 const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
 const DEFAULT_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
-const REQUEST_TIMEOUT_MS = 26000;
-const MAX_TRANSIENT_RETRIES = 2;
+const UNIVERSAL_FLASH_FALLBACK = 'gemini-2.5-flash';
+const PER_ATTEMPT_TIMEOUT_MS = 12000;
+const TOTAL_GEMINI_BUDGET_MS = 17500;
+const MAX_TRANSIENT_RETRIES = 1;
 
 const GEMINI_RESPONSE_SCHEMA: Schema = {
   type: Type.OBJECT,
@@ -93,9 +95,13 @@ export function classifyProviderError(err: unknown): ClassifiedError {
     return { kind: 'malformed', statusCode: 502 };
   }
 
-  const obj = (err ?? {}) as { status?: number; code?: number; message?: string };
+  const obj = (err ?? {}) as { status?: number; code?: number; message?: string; name?: string };
   const status = Number(obj.status ?? obj.code ?? 0);
   const msg = String(obj.message ?? '').toLowerCase();
+
+  if (obj.name === 'AbortError' || obj.name === 'TimeoutError') {
+    return { kind: 'transient', statusCode: 504 };
+  }
 
   if (
     status === 401 ||
@@ -142,6 +148,17 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function buildThinkingConfig(model: string) {
+  const lower = model.toLowerCase();
+  if (lower.includes('gemini-3')) {
+    return { thinkingLevel: ThinkingLevel.MINIMAL };
+  }
+  if (lower.includes('gemini-2.5')) {
+    return { thinkingBudget: 0 };
+  }
+  return undefined;
+}
+
 async function defaultCallModel(params: {
   apiKey: string;
   model: string;
@@ -153,20 +170,35 @@ async function defaultCallModel(params: {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), params.timeoutMs);
 
-  try {
-    const response = await ai.models.generateContent({
+  const thinkingConfig = buildThinkingConfig(params.model);
+
+  const execute = (withThinking: boolean) =>
+    ai.models.generateContent({
       model: params.model,
       contents: params.prompt,
       config: {
         systemInstruction: params.systemInstruction,
         temperature: 0.8,
-        maxOutputTokens: 4096,
+        maxOutputTokens: 3200,
         responseMimeType: 'application/json',
         responseSchema: GEMINI_RESPONSE_SCHEMA,
+        ...(withThinking && thinkingConfig ? { thinkingConfig } : {}),
         abortSignal: controller.signal,
       },
     });
-    return response.text ?? '';
+
+  try {
+    try {
+      const response = await execute(true);
+      return response.text ?? '';
+    } catch (err) {
+      const msg = String((err as { message?: string })?.message ?? '').toLowerCase();
+      if (thinkingConfig && msg.includes('thinking')) {
+        const response = await execute(false);
+        return response.text ?? '';
+      }
+      throw err;
+    }
   } finally {
     clearTimeout(timer);
   }
@@ -272,10 +304,11 @@ export async function generateStructuredWithGemini(
   }
 
   const callModel = deps.callModel ?? defaultCallModel;
-  const models = [primaryModel, fallbackModel].filter(
+  const models = [primaryModel, fallbackModel, UNIVERSAL_FLASH_FALLBACK].filter(
     (m, i, arr) => Boolean(m) && arr.indexOf(m) === i,
   );
 
+  const startedAt = Date.now();
   let lastClassified: ClassifiedError = { kind: 'fatal', statusCode: 500 };
 
   for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
@@ -286,13 +319,22 @@ export async function generateStructuredWithGemini(
       const model = models[modelIdx];
 
       for (let attempt = 0; attempt <= MAX_TRANSIENT_RETRIES; attempt++) {
+        const elapsed = Date.now() - startedAt;
+        const remainingBudget = TOTAL_GEMINI_BUDGET_MS - elapsed;
+        if (remainingBudget <= 1200) {
+          lastClassified = { kind: 'transient', statusCode: 504 };
+          break;
+        }
+
+        const attemptTimeout = Math.min(PER_ATTEMPT_TIMEOUT_MS, remainingBudget);
+
         try {
           const text = await callModel({
             apiKey,
             model,
             prompt,
             systemInstruction: GLOBAL_SYSTEM_PROMPT,
-            timeoutMs: REQUEST_TIMEOUT_MS,
+            timeoutMs: attemptTimeout,
           });
           return normalizeGeneratedContent(text);
         } catch (err) {
@@ -301,7 +343,7 @@ export async function generateStructuredWithGemini(
 
           // Sanitized error log without ever printing API keys or raw user topics
           console.error(
-            `[TITLEi Gemini] attempt failed: keySlot=${keyIdx + 1} model=${model} kind=${classified.kind} status=${classified.statusCode}`,
+            `[TITLEi Gemini] attempt failed: keySlot=${keyIdx + 1} model=${model} kind=${classified.kind} status=${classified.statusCode} elapsedMs=${Date.now() - startedAt}`,
           );
 
           if (classified.kind === 'key_invalid') {
@@ -327,16 +369,18 @@ export async function generateStructuredWithGemini(
 
           if ((classified.kind === 'transient' || classified.kind === 'malformed') && attempt < MAX_TRANSIENT_RETRIES) {
             const backoffMs = 350 * Math.pow(2, attempt);
-            await sleep(backoffMs);
-            continue;
+            if (Date.now() - startedAt + backoffMs + 1500 < TOTAL_GEMINI_BUDGET_MS) {
+              await sleep(backoffMs);
+              continue;
+            }
           }
 
-          // Exhausted retries for this model
+          // Exhausted retries or budget for this model
           break;
         }
       }
 
-      if (keyFailedPermanently) break;
+      if (keyFailedPermanently || Date.now() - startedAt >= TOTAL_GEMINI_BUDGET_MS - 1200) break;
     }
 
     // Only attempt secondary key on eligible key-specific failures

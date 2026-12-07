@@ -10,6 +10,23 @@ export interface RateLimitResult {
 const MINUTE_LIMIT = 5;
 const HOUR_LIMIT = 30;
 const MAX_CONCURRENT = 2;
+const REDIS_OP_TIMEOUT_MS = 3500;
+
+function withTimeout<T>(promise: Promise<T>, ms = REDIS_OP_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('REDIS_TIMEOUT')), ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 let cachedRedis: Redis | null = null;
 
@@ -57,15 +74,15 @@ export async function enforceRateLimit(
   const hourKey = `rl:hr:${clientId}:${hourBucket}`;
   const concurrentKey = `rl:conc:${clientId}`;
 
-  // Check concurrency first
+  // Check concurrency first with bounded timeout
   let concCount: number;
   try {
-    concCount = await redis.incr(concurrentKey);
+    concCount = await withTimeout(redis.incr(concurrentKey));
     if (concCount === 1) {
-      await redis.expire(concurrentKey, 45);
+      await withTimeout(redis.expire(concurrentKey, 45));
     }
   } catch {
-    console.error('[TITLEi RateLimit] Redis request failed during concurrency check');
+    console.error('[TITLEi RateLimit] Redis request failed or timed out during concurrency check');
     return {
       allowed: false,
       retryAfterSeconds: 15,
@@ -73,7 +90,7 @@ export async function enforceRateLimit(
     };
   }
   if (concCount > MAX_CONCURRENT) {
-    await redis.decr(concurrentKey).catch(() => {});
+    await withTimeout(redis.decr(concurrentKey)).catch(() => {});
     return {
       allowed: false,
       retryAfterSeconds: 5,
@@ -83,9 +100,9 @@ export async function enforceRateLimit(
 
   const release = async () => {
     try {
-      const remaining = await redis.decr(concurrentKey);
+      const remaining = await withTimeout(redis.decr(concurrentKey), 2000);
       if (remaining <= 0) {
-        await redis.expire(concurrentKey, 1);
+        await withTimeout(redis.expire(concurrentKey, 1), 2000);
       }
     } catch {
       // Best-effort concurrency release; 45s TTL guards against leaks
@@ -93,13 +110,13 @@ export async function enforceRateLimit(
   };
 
   try {
-    const minCount = await redis.incr(minuteKey);
+    const minCount = await withTimeout(redis.incr(minuteKey));
     if (minCount === 1) {
-      await redis.expire(minuteKey, 65);
+      await withTimeout(redis.expire(minuteKey, 65));
     }
     if (minCount > MINUTE_LIMIT) {
       await release();
-      const ttl = await redis.ttl(minuteKey);
+      const ttl = await withTimeout(redis.ttl(minuteKey)).catch(() => -1);
       return {
         allowed: false,
         retryAfterSeconds: ttl > 0 ? ttl : 60 - (nowSec % 60),
@@ -107,13 +124,13 @@ export async function enforceRateLimit(
       };
     }
 
-    const hrCount = await redis.incr(hourKey);
+    const hrCount = await withTimeout(redis.incr(hourKey));
     if (hrCount === 1) {
-      await redis.expire(hourKey, 3610);
+      await withTimeout(redis.expire(hourKey, 3610));
     }
     if (hrCount > HOUR_LIMIT) {
       await release();
-      const ttl = await redis.ttl(hourKey);
+      const ttl = await withTimeout(redis.ttl(hourKey)).catch(() => -1);
       return {
         allowed: false,
         retryAfterSeconds: ttl > 0 ? ttl : 3600 - (nowSec % 3600),
@@ -122,8 +139,13 @@ export async function enforceRateLimit(
     }
 
     return { allowed: true, release };
-  } catch (err) {
+  } catch {
     await release();
-    throw err;
+    console.error('[TITLEi RateLimit] Redis request failed or timed out during quota check');
+    return {
+      allowed: false,
+      retryAfterSeconds: 15,
+      reason: 'REDIS_ERROR',
+    };
   }
 }
