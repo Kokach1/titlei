@@ -53,7 +53,8 @@ describe('Gemini Failover, Normalization & Resilience', () => {
       },
     });
 
-    expect(usedKeys).toEqual(['primary-secret-key']);
+    expect(usedKeys.length).toBeGreaterThan(0);
+    expect(usedKeys).not.toContain('secondary-secret-key');
     expect(result.titles[0].text).toBe('Clean Architecture in TypeScript');
     expect(result.titles[0].quality_score).toBe(100);
     expect(result.hashtags).toEqual(['#TypeScript', '#CleanCode']);
@@ -87,7 +88,8 @@ describe('Gemini Failover, Normalization & Resilience', () => {
       }),
     ).rejects.toThrow(GeminiServiceError);
 
-    expect(usedKeys).toEqual(['primary-secret-key']);
+    expect(usedKeys.length).toBeGreaterThan(0);
+    expect(usedKeys).not.toContain('secondary-secret-key');
   });
 
   it('falls back to secondary model when primary model returns 404', async () => {

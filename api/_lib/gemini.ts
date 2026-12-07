@@ -325,27 +325,29 @@ async function discoverActiveFlashModels(
       const l = name.toLowerCase();
       let score = 0;
       if (l.includes('flash')) score += 50;
-      if (l.includes('lite')) score += 12;
-      if (l.includes('gemini-3')) score += 30;
-      else if (l.includes('gemini-2.5')) score += 24;
-      else if (l.includes('gemini-2.0')) score += 16;
-      if (l.includes('preview')) score -= 28; // Prefer GA models over preview models with tighter/zero free-tier limits
-      if (l.includes('latest')) score -= 6;
+      // Known Google AI Studio free-tier Flash models get highest priority
+      if (l === 'gemini-2.5-flash' || l === 'gemini-2.5-flash-lite') score += 45;
+      else if (l === 'gemini-2.0-flash' || l === 'gemini-2.0-flash-lite') score += 40;
+      else if (l === 'gemini-flash-latest' || l === 'gemini-flash-lite-latest') score += 35;
+      else if (l.includes('gemini-2.5')) score += 26;
+      else if (l.includes('gemini-2.0')) score += 20;
+      else if (l.includes('gemini-3')) score += 15;
+      if (l.includes('lite')) score += 5;
+      if (l.includes('preview')) score -= 28;
       if (l.includes('exp') || l.includes('thinking') || l.includes('001')) score -= 18;
       return score;
     };
 
     textGeminiModels.sort((a, b) => scoreModel(b) - scoreModel(a) || b.localeCompare(a));
-    // Ensure diverse generations/variants are represented in top 5
     const selected: string[] = [];
     const pickFirst = (pred: (n: string) => boolean) => {
       const match = textGeminiModels.find((n) => pred(n) && !selected.includes(n));
       if (match) selected.push(match);
     };
-    pickFirst((n) => n.toLowerCase().includes('gemini-3') && n.toLowerCase().includes('flash') && !n.toLowerCase().includes('preview'));
-    pickFirst((n) => n.toLowerCase().includes('gemini-2.5-flash') && !n.toLowerCase().includes('lite'));
-    pickFirst((n) => n.toLowerCase().includes('gemini-2.5-flash-lite'));
-    pickFirst((n) => n.toLowerCase().includes('gemini-2.0-flash') && !n.toLowerCase().includes('lite'));
+    pickFirst((n) => n.toLowerCase() === 'gemini-2.5-flash');
+    pickFirst((n) => n.toLowerCase() === 'gemini-2.5-flash-lite');
+    pickFirst((n) => n.toLowerCase() === 'gemini-2.0-flash');
+    pickFirst((n) => n.toLowerCase() === 'gemini-flash-latest');
     for (const m of textGeminiModels) {
       if (selected.length >= 5) break;
       if (!selected.includes(m)) selected.push(m);
@@ -396,7 +398,7 @@ export async function generateStructuredWithGemini(
   for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
     const apiKey = keys[keyIdx];
     let keyFailedPermanently = false;
-    let allModelsUnavailable = true;
+    let shouldDiscoverModels = true;
 
     for (let modelIdx = 0; modelIdx < models.length; modelIdx++) {
       const model = models[modelIdx];
@@ -406,7 +408,7 @@ export async function generateStructuredWithGemini(
         const remainingBudget = TOTAL_GEMINI_BUDGET_MS - elapsed;
         if (remainingBudget <= 1200) {
           lastClassified = { kind: 'transient', statusCode: 504 };
-          allModelsUnavailable = false;
+          shouldDiscoverModels = false;
           break;
         }
 
@@ -433,18 +435,13 @@ export async function generateStructuredWithGemini(
           if (classified.kind === 'key_invalid') {
             // Eligible key-specific failure -> rotate to key 2 if available
             keyFailedPermanently = true;
-            allModelsUnavailable = false;
+            shouldDiscoverModels = false;
             break;
           }
 
           if (classified.kind === 'quota') {
-            // Do not rotate keys to bypass quota limits
-            throw new GeminiServiceError(
-              'AI_QUOTA_EXCEEDED',
-              'The AI service is temporarily at capacity. Please wait a moment and try again.',
-              429,
-              true,
-            );
+            // Do not rotate keys on 429, but try other models on the same key (free-tier limits are per-model)
+            break;
           }
 
           if (classified.kind === 'model_unavailable') {
@@ -455,7 +452,7 @@ export async function generateStructuredWithGemini(
             break;
           }
 
-          allModelsUnavailable = false;
+          shouldDiscoverModels = false;
 
           if ((classified.kind === 'transient' || classified.kind === 'malformed') && attempt < MAX_TRANSIENT_RETRIES) {
             const backoffMs = 350 * Math.pow(2, attempt);
@@ -473,9 +470,9 @@ export async function generateStructuredWithGemini(
       if (keyFailedPermanently || Date.now() - startedAt >= TOTAL_GEMINI_BUDGET_MS - 1200) break;
     }
 
-    // If all static model IDs returned 404 on a real SDK call, discover active Flash models dynamically
+    // If static model IDs returned 404 or 429 on a real SDK call, discover active free-tier Flash models on the same key
     if (
-      allModelsUnavailable &&
+      shouldDiscoverModels &&
       !deps.callModel &&
       Date.now() - startedAt < TOTAL_GEMINI_BUDGET_MS - 3000
     ) {
@@ -501,10 +498,18 @@ export async function generateStructuredWithGemini(
           if (lastClassified.kind === 'key_invalid') {
             break;
           }
-          // Different Gemini models on the same key have independent free-tier quotas (or limit: 0);
-          // try remaining discovered models on the same key before returning 429.
         }
       }
+    }
+
+    // Never rotate keys on quota errors
+    if (lastClassified.kind === 'quota') {
+      throw new GeminiServiceError(
+        'AI_QUOTA_EXCEEDED',
+        'Google Gemini free-tier quota is exhausted or unavailable for this API key. Check your rate limits in Google AI Studio.',
+        429,
+        true,
+      );
     }
 
     // Only attempt secondary key on eligible key-specific failures
