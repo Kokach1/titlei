@@ -325,13 +325,13 @@ async function discoverActiveFlashModels(
       const l = name.toLowerCase();
       let score = 0;
       if (l.includes('flash')) score += 50;
-      if (l.includes('lite')) score += 15; // Flash-Lite has lowest latency & highest RPM/TPM quota
+      if (l.includes('lite')) score += 12;
       if (l.includes('gemini-3')) score += 30;
-      else if (l.includes('gemini-2.5')) score += 22;
-      else if (l.includes('gemini-2.0')) score += 14;
-      if (l.includes('preview')) score -= 4;
+      else if (l.includes('gemini-2.5')) score += 24;
+      else if (l.includes('gemini-2.0')) score += 16;
+      if (l.includes('preview')) score -= 28; // Prefer GA models over preview models with tighter/zero free-tier limits
       if (l.includes('latest')) score -= 6;
-      if (l.includes('exp') || l.includes('thinking') || l.includes('001')) score -= 12;
+      if (l.includes('exp') || l.includes('thinking') || l.includes('001')) score -= 18;
       return score;
     };
 
@@ -483,7 +483,10 @@ export async function generateStructuredWithGemini(
           console.error(
             `[TITLEi Gemini] discovered model failed: model=${discovered} kind=${lastClassified.kind} status=${lastClassified.statusCode}`,
           );
-          if (lastClassified.kind === 'quota' || lastClassified.kind === 'key_invalid') {
+          if (lastClassified.kind === 'key_invalid') {
+            break;
+          }
+          if (lastClassified.kind === 'quota' && !discovered.toLowerCase().includes('preview')) {
             break;
           }
         }
