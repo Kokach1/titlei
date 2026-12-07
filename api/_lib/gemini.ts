@@ -16,7 +16,6 @@ const TOTAL_GEMINI_BUDGET_MS = 23500;
 const MAX_TRANSIENT_RETRIES = 1;
 
 let cachedDiscoveredModel: string | null = null;
-const unavailableModels = new Set<string>();
 
 function cleanEnv(val?: string): string {
   return (val ?? '').trim().replace(/^["']|["']$/g, '');
@@ -400,11 +399,7 @@ export async function generateStructuredWithGemini(
     UNIVERSAL_FREE_FLASH_BACKUP,
   ]
     .filter((m): m is string => Boolean(m))
-    .filter(
-      (m, i, arr) =>
-        arr.indexOf(m) === i &&
-        (Boolean(deps.callModel) || !unavailableModels.has(m)),
-    );
+    .filter((m, i, arr) => arr.indexOf(m) === i);
 
   const startedAt = Date.now();
   let lastClassified: ClassifiedError = { kind: 'fatal', statusCode: 500 };
@@ -471,10 +466,7 @@ export async function generateStructuredWithGemini(
           }
 
           if (classified.kind === 'model_unavailable') {
-            // Remember 404 model in warm instance and move to fallback
-            if (!deps.callModel) {
-              unavailableModels.add(model);
-            }
+            // Move to fallback model on same key
             break;
           }
 
