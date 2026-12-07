@@ -8,10 +8,21 @@ import { GLOBAL_SYSTEM_PROMPT } from './prompts.js';
 
 const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
 const DEFAULT_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
-const UNIVERSAL_FLASH_FALLBACK = 'gemini-2.5-flash';
+const EXTRA_FLASH_FALLBACKS = [
+  'gemini-3-flash-preview',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-2.5-flash',
+] as const;
 const PER_ATTEMPT_TIMEOUT_MS = 12000;
 const TOTAL_GEMINI_BUDGET_MS = 17500;
 const MAX_TRANSIENT_RETRIES = 1;
+
+let cachedDiscoveredModel: string | null = null;
+
+function cleanEnv(val?: string): string {
+  return (val ?? '').trim().replace(/^["']|["']$/g, '');
+}
 
 const GEMINI_RESPONSE_SCHEMA: Schema = {
   type: Type.OBJECT,
@@ -287,14 +298,43 @@ export class GeminiServiceError extends Error {
   }
 }
 
+async function discoverActiveFlashModel(
+  apiKey: string,
+  excludeModels: Set<string>,
+): Promise<string | null> {
+  try {
+    const ai = new GoogleGenAI({ apiKey });
+    const pager = await ai.models.list({ config: { pageSize: 50 } });
+    const candidates = pager.page
+      .filter((m) => {
+        const name = (m.name ?? '').replace(/^models\//, '');
+        if (!name || excludeModels.has(name)) return false;
+        const lower = name.toLowerCase();
+        if (!lower.includes('gemini') || !lower.includes('flash')) return false;
+        if (lower.includes('image') || lower.includes('audio') || lower.includes('tts')) {
+          return false;
+        }
+        const actions = m.supportedActions ?? [];
+        return actions.length === 0 || actions.includes('generateContent');
+      })
+      .map((m) => (m.name ?? '').replace(/^models\//, ''));
+
+    // Prefer newest Gemini 3/2.5 Flash models
+    candidates.sort((a, b) => b.localeCompare(a));
+    return candidates[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export async function generateStructuredWithGemini(
   prompt: string,
   deps: GeminiGatewayDeps = {},
 ): Promise<GeneratedContent> {
-  const key1 = process.env.GEMINI_API_KEY_1?.trim();
-  const key2 = process.env.GEMINI_API_KEY_2?.trim();
-  const primaryModel = process.env.GEMINI_PRIMARY_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
-  const fallbackModel = process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
+  const key1 = cleanEnv(process.env.GEMINI_API_KEY_1);
+  const key2 = cleanEnv(process.env.GEMINI_API_KEY_2);
+  const primaryModel = cleanEnv(process.env.GEMINI_PRIMARY_MODEL) || DEFAULT_PRIMARY_MODEL;
+  const fallbackModel = cleanEnv(process.env.GEMINI_FALLBACK_MODEL) || DEFAULT_FALLBACK_MODEL;
 
   const keys = [key1, key2].filter((k): k is string => Boolean(k));
   if (keys.length === 0) {
@@ -307,9 +347,12 @@ export async function generateStructuredWithGemini(
   }
 
   const callModel = deps.callModel ?? defaultCallModel;
-  const models = [primaryModel, fallbackModel, UNIVERSAL_FLASH_FALLBACK].filter(
-    (m, i, arr) => Boolean(m) && arr.indexOf(m) === i,
-  );
+  const models = [
+    cachedDiscoveredModel,
+    primaryModel,
+    fallbackModel,
+    ...EXTRA_FLASH_FALLBACKS,
+  ].filter((m, i, arr): m is string => Boolean(m) && arr.indexOf(m) === i);
 
   const startedAt = Date.now();
   let lastClassified: ClassifiedError = { kind: 'fatal', statusCode: 500 };
@@ -317,6 +360,7 @@ export async function generateStructuredWithGemini(
   for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
     const apiKey = keys[keyIdx];
     let keyFailedPermanently = false;
+    let allModelsUnavailable = true;
 
     for (let modelIdx = 0; modelIdx < models.length; modelIdx++) {
       const model = models[modelIdx];
@@ -326,6 +370,7 @@ export async function generateStructuredWithGemini(
         const remainingBudget = TOTAL_GEMINI_BUDGET_MS - elapsed;
         if (remainingBudget <= 1200) {
           lastClassified = { kind: 'transient', statusCode: 504 };
+          allModelsUnavailable = false;
           break;
         }
 
@@ -352,6 +397,7 @@ export async function generateStructuredWithGemini(
           if (classified.kind === 'key_invalid') {
             // Eligible key-specific failure -> rotate to key 2 if available
             keyFailedPermanently = true;
+            allModelsUnavailable = false;
             break;
           }
 
@@ -370,6 +416,8 @@ export async function generateStructuredWithGemini(
             break;
           }
 
+          allModelsUnavailable = false;
+
           if ((classified.kind === 'transient' || classified.kind === 'malformed') && attempt < MAX_TRANSIENT_RETRIES) {
             const backoffMs = 350 * Math.pow(2, attempt);
             if (Date.now() - startedAt + backoffMs + 1500 < TOTAL_GEMINI_BUDGET_MS) {
@@ -384,6 +432,33 @@ export async function generateStructuredWithGemini(
       }
 
       if (keyFailedPermanently || Date.now() - startedAt >= TOTAL_GEMINI_BUDGET_MS - 1200) break;
+    }
+
+    // If all static model IDs returned 404 on a real SDK call, discover an active Flash model dynamically
+    if (
+      allModelsUnavailable &&
+      !deps.callModel &&
+      Date.now() - startedAt < TOTAL_GEMINI_BUDGET_MS - 3000
+    ) {
+      const discovered = await discoverActiveFlashModel(apiKey, new Set(models));
+      if (discovered) {
+        try {
+          const text = await callModel({
+            apiKey,
+            model: discovered,
+            prompt,
+            systemInstruction: GLOBAL_SYSTEM_PROMPT,
+            timeoutMs: Math.max(3000, TOTAL_GEMINI_BUDGET_MS - (Date.now() - startedAt)),
+          });
+          cachedDiscoveredModel = discovered;
+          return normalizeGeneratedContent(text);
+        } catch (err) {
+          lastClassified = classifyProviderError(err);
+          console.error(
+            `[TITLEi Gemini] discovered model failed: model=${discovered} kind=${lastClassified.kind} status=${lastClassified.statusCode}`,
+          );
+        }
+      }
     }
 
     // Only attempt secondary key on eligible key-specific failures
