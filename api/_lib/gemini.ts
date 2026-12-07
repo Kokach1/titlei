@@ -179,7 +179,7 @@ async function defaultCallModel(params: {
       config: {
         systemInstruction: params.systemInstruction,
         temperature: 0.8,
-        maxOutputTokens: 3200,
+        maxOutputTokens: 4096,
         responseMimeType: 'application/json',
         responseSchema: GEMINI_RESPONSE_SCHEMA,
         ...(withThinking && thinkingConfig ? { thinkingConfig } : {}),
@@ -211,6 +211,9 @@ export function normalizeGeneratedContent(rawJsonText: string): GeneratedContent
   }
 
   const parsedJson = JSON.parse(clean) as Record<string, unknown>;
+  if (parsedJson && parsedJson.descriptions === null) {
+    delete parsedJson.descriptions;
+  }
   if (parsedJson && Array.isArray(parsedJson.titles)) {
     parsedJson.titles = parsedJson.titles.map((item) => {
       if (item && typeof item === 'object' && 'quality_score' in item) {
@@ -256,7 +259,7 @@ export function normalizeGeneratedContent(rawJsonText: string): GeneratedContent
       quality_score: Math.max(0, Math.min(100, Math.round(t.quality_score))),
     })),
     description: sanitizePlainText(validated.description),
-    descriptions: validated.descriptions?.map(sanitizePlainText).filter(Boolean),
+    descriptions: validated.descriptions ? validated.descriptions.map(sanitizePlainText).filter(Boolean) : undefined,
     hashtags: uniqueHashtags,
     tags: uniqueTags,
     hooks: validated.hooks.map(sanitizePlainText).filter(Boolean),
@@ -394,6 +397,33 @@ export async function generateStructuredWithGemini(
       'AI_TEMPORARILY_UNAVAILABLE',
       'The AI service took too long to respond. Please try again.',
       504,
+      true,
+    );
+  }
+
+  if (lastClassified.kind === 'key_invalid') {
+    throw new GeminiServiceError(
+      'AI_KEY_INVALID',
+      'The configured Gemini API key was rejected by Google AI. Verify GEMINI_API_KEY_1 in Vercel Environment Variables.',
+      502,
+      false,
+    );
+  }
+
+  if (lastClassified.kind === 'model_unavailable') {
+    throw new GeminiServiceError(
+      'AI_MODEL_UNAVAILABLE',
+      'The configured Gemini model is unavailable. Set GEMINI_PRIMARY_MODEL to an active model (e.g. gemini-2.5-flash).',
+      502,
+      false,
+    );
+  }
+
+  if (lastClassified.kind === 'malformed') {
+    throw new GeminiServiceError(
+      'AI_OUTPUT_INVALID',
+      'The AI returned an incomplete response. Please try again.',
+      502,
       true,
     );
   }

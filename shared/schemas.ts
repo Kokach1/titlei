@@ -143,36 +143,30 @@ export const generateRequestSchema = z
 export type GenerateRequest = z.input<typeof generateRequestSchema>;
 export type ParsedGenerateRequest = z.infer<typeof generateRequestSchema>;
 
-export const titleItemSchema = z
-  .object({
-    text: z.string().min(1).max(200),
-    style: z.string().min(1).max(80),
-    reasoning: z.string().min(1).max(400),
-    quality_score: z.number().int().min(0).max(100),
-  })
-  .strict();
+export const titleItemSchema = z.object({
+  text: z.string().min(1),
+  style: z.string().min(1),
+  reasoning: z.string().min(1),
+  quality_score: z.number().int().min(0).max(100),
+});
 
-export const thumbnailIdeaSchema = z
-  .object({
-    concept: z.string().min(1).max(400),
-    text: z.string().min(1).max(120),
-    composition: z.string().min(1).max(400),
-    colors: z.string().min(1).max(200),
-  })
-  .strict();
+export const thumbnailIdeaSchema = z.object({
+  concept: z.string().min(1),
+  text: z.string().min(1),
+  composition: z.string().min(1),
+  colors: z.string().min(1),
+});
 
-export const generatedContentSchema = z
-  .object({
-    titles: z.array(titleItemSchema),
-    description: z.string(),
-    descriptions: z.array(z.string()).optional(),
-    hashtags: z.array(z.string()),
-    tags: z.array(z.string()),
-    hooks: z.array(z.string()),
-    thumbnail_ideas: z.array(thumbnailIdeaSchema),
-    pinned_comments: z.array(z.string()),
-  })
-  .strict();
+export const generatedContentSchema = z.object({
+  titles: z.array(titleItemSchema),
+  description: z.string(),
+  descriptions: z.array(z.string()).optional(),
+  hashtags: z.array(z.string()),
+  tags: z.array(z.string()),
+  hooks: z.array(z.string()),
+  thumbnail_ideas: z.array(thumbnailIdeaSchema),
+  pinned_comments: z.array(z.string()),
+});
 
 export type TitleItem = z.infer<typeof titleItemSchema>;
 export type ThumbnailIdea = z.infer<typeof thumbnailIdeaSchema>;
